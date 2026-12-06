@@ -120,6 +120,16 @@ function App() {
     return unsubscribe
   }, [])
 
+  const refreshAvailableWallets = useCallback(() => {
+    walletStore._refreshInjectedWallets()
+    setWallets(walletStore.getWallets())
+  }, [])
+
+  useEffect(() => {
+    window.addEventListener('focus', refreshAvailableWallets)
+    return () => window.removeEventListener('focus', refreshAvailableWallets)
+  }, [refreshAvailableWallets])
+
   useEffect(() => {
     if (!connectedWallet) return
     return connectedWallet.features[StandardEvents].on('change', ({ accounts }) => {
@@ -440,6 +450,11 @@ function App() {
           : 'Could not switch the wallet to Starknet Sepolia.',
       )
     }
+  }
+
+  const openWalletConnect = () => {
+    refreshAvailableWallets()
+    setConnectOpen(true)
   }
 
   const transact = async (
@@ -841,7 +856,7 @@ function App() {
               <button
                 type="button"
                 className="wallet-connect-button"
-                onClick={() => setConnectOpen(true)}
+                onClick={openWalletConnect}
                 disabled={isConnecting || busy}
               >
                 {isConnecting ? 'Connecting…' : 'Connect wallet'}
@@ -962,7 +977,7 @@ function App() {
           <button
             type="button"
             className="wallet-connect-button"
-            onClick={() => setConnectOpen(true)}
+            onClick={openWalletConnect}
           >
             Connect wallet
           </button>
