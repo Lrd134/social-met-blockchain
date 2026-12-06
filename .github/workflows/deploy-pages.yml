@@ -15,8 +15,11 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/configure-pages@v5
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -24,14 +27,11 @@ jobs:
           cache-dependency-path: package-lock.json
       - run: npm ci
       - name: Build Sepolia frontend
-        run: |
-          npm run build -- --base "$PAGES_BASE_PATH"
+        run: npm run build -- --base /social-met-blockchain/
         env:
           VITE_SEPOLIA_RPC_URL: https://starknet-sepolia-rpc.publicnode.com
           VITE_SEPOLIA_CONTRACT_ADDRESS: 0x0017dea542803f0de62532aca386086bdb9d350e1702b6c57c8160537904fdf7
           VITE_SEPOLIA_EXPLORER_URL: https://sepolia.voyager.online
-          PAGES_BASE_PATH: ${{ github.event.repository.name == format('{0}.github.io', github.repository_owner) && '/' || format('/{0}/', github.event.repository.name) }}
-      - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
           path: dist
