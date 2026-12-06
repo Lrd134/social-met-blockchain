@@ -30,7 +30,7 @@ jobs:
         run: npm run build -- --base /social-met-blockchain/
         env:
           VITE_SEPOLIA_RPC_URL: https://starknet-sepolia-rpc.publicnode.com
-          VITE_SEPOLIA_CONTRACT_ADDRESS: 0x0017dea542803f0de62532aca386086bdb9d350e1702b6c57c8160537904fdf7
+          VITE_SEPOLIA_CONTRACT_ADDRESS: "0x0017dea542803f0de62532aca386086bdb9d350e1702b6c57c8160537904fdf7"
           VITE_SEPOLIA_EXPLORER_URL: https://sepolia.voyager.online
       - uses: actions/upload-pages-artifact@v3
         with:
