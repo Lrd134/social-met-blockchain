@@ -131,6 +131,38 @@ function decodeByteArray(data: string[]): Uint8Array {
   return decoded.bytes
 }
 
+export async function loadAccountProfile(
+  provider: ProviderInterface,
+  contractAddress: string,
+  accountAddress: string,
+): Promise<ProfileEvent | null> {
+  const parsedContractAddress = validateAndParseAddress(contractAddress)
+  const address = validateAndParseAddress(accountAddress)
+  const usernameHash = await provider.callContract({
+    contractAddress: parsedContractAddress,
+    entrypoint: 'username_hash_of',
+    calldata: [address],
+  })
+  if (!usernameHash[0]) throw new Error('The contract returned no registration status.')
+  if (BigInt(usernameHash[0]) === 0n) return null
+
+  const [username, bio, publicKey] = await Promise.all(
+    ['username_of', 'bio_of', 'encryption_public_key_of'].map((entrypoint) =>
+      provider.callContract({
+        contractAddress: parsedContractAddress,
+        entrypoint,
+        calldata: [address],
+      }),
+    ),
+  )
+  return {
+    address,
+    username: new TextDecoder('utf-8', { fatal: true }).decode(decodeByteArray(username)),
+    bio: new TextDecoder('utf-8', { fatal: true }).decode(decodeByteArray(bio)),
+    publicKey: decodeByteArray(publicKey),
+  }
+}
+
 function selector(name: string): string {
   return hash.getSelectorFromName(name)
 }
