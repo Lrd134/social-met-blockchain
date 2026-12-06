@@ -657,11 +657,29 @@ function App() {
           calldata: new CairoByteArray(bio).toApiRequest(),
         })
       }
-      await transact(
+      const transactionHash = await transact(
         calls,
-        `Registered @${username}.`,
+        'Registration transaction confirmed; verifying profile…',
       )
+      if (!transactionHash) return
+      if (!provider) throw new Error('Sepolia RPC is unavailable to verify the profile.')
+      const usernameHash = await provider.callContract({
+        contractAddress,
+        entrypoint: 'username_hash_of',
+        calldata: [accountAddress],
+      })
+      if (!usernameHash[0]) throw new Error('The contract returned no registration status.')
+      if (BigInt(usernameHash[0]) === 0n) {
+        setNotice('')
+        setError(
+          'The transaction was accepted, but this account is not registered on the configured contract. Check this site’s contract address.',
+        )
+        return
+      }
+      setNotice(`Registered @${username}.`)
+      setActivePage('feed')
     } catch (registrationError) {
+      setNotice('')
       setError(registrationError instanceof Error ? registrationError.message : 'Could not register profile.')
     }
   }
