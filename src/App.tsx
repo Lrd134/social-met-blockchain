@@ -65,6 +65,7 @@ type ContractCall = {
 }
 
 const NOTIFICATION_TIMEOUT_MS = 30_000
+const WALLET_CONNECT_TIMEOUT_MS = 60_000
 const SEPOLIA_CHAIN_ID = '0x534e5f5345504f4c4941'
 const walletStore = createStore({ eip1193Adapters: [] })
 
@@ -98,6 +99,7 @@ function App() {
   const [messages, setMessages] = useState<DirectMessageView[]>([])
   const lastPublicPostBlockRef = useRef(-1)
   const pollingPublicPostsRef = useRef(false)
+  const connectAttemptRef = useRef(0)
   const [refreshing, setRefreshing] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -134,6 +136,28 @@ function App() {
     window.addEventListener('focus', refreshAvailableWallets)
     return () => window.removeEventListener('focus', refreshAvailableWallets)
   }, [refreshAvailableWallets])
+
+  const resetWalletConnect = useCallback(() => {
+    connectAttemptRef.current += 1
+    setIsConnecting(false)
+    setConnectOpen(false)
+  }, [])
+
+  useEffect(() => {
+    const handlePageHide = () => {
+      connectAttemptRef.current += 1
+    }
+    const handlePageShow = () => {
+      resetWalletConnect()
+      refreshAvailableWallets()
+    }
+    window.addEventListener('pagehide', handlePageHide)
+    window.addEventListener('pageshow', handlePageShow)
+    return () => {
+      window.removeEventListener('pagehide', handlePageHide)
+      window.removeEventListener('pageshow', handlePageShow)
+    }
+  }, [refreshAvailableWallets, resetWalletConnect])
 
   useEffect(() => {
     if (!connectedWallet) return
@@ -467,11 +491,22 @@ function App() {
   ])
 
   const connectWallet = async (connector: (typeof wallets)[number]) => {
+    const attempt = ++connectAttemptRef.current
+    let timeoutId: number | undefined
     setIsConnecting(true)
     setError('')
     setConnectionMessage('')
     try {
-      const { accounts } = await connector.features[StandardConnect].connect({ silent: false })
+      const { accounts } = await Promise.race([
+        connector.features[StandardConnect].connect({ silent: false }),
+        new Promise<never>((_, reject) => {
+          timeoutId = window.setTimeout(
+            () => reject(new Error('Wallet connection timed out. Close its prompt and try again.')),
+            WALLET_CONNECT_TIMEOUT_MS,
+          )
+        }),
+      ])
+      if (attempt !== connectAttemptRef.current) return
       const walletAccount = accounts[0]
       if (!walletAccount) throw new Error('The wallet did not authorize a connection.')
       setConnectedWallet(connector)
@@ -483,11 +518,13 @@ function App() {
       )
       setConnectOpen(false)
     } catch (connectError) {
+      if (attempt !== connectAttemptRef.current) return
       setConnectionMessage(
         connectError instanceof Error ? connectError.message : 'Could not connect this wallet.',
       )
     } finally {
-      setIsConnecting(false)
+      if (timeoutId !== undefined) window.clearTimeout(timeoutId)
+      if (attempt === connectAttemptRef.current) setIsConnecting(false)
     }
   }
 
@@ -956,7 +993,7 @@ function App() {
           className="wallet-modal-backdrop"
           role="presentation"
           onMouseDown={(event) => {
-            if (event.target === event.currentTarget) setConnectOpen(false)
+              if (event.target === event.currentTarget) resetWalletConnect()
           }}
         >
           <section
@@ -974,7 +1011,7 @@ function App() {
                 type="button"
                 className="wallet-modal-close"
                 aria-label="Close wallet dialog"
-                onClick={() => setConnectOpen(false)}
+                onClick={resetWalletConnect}
               >
                 ×
               </button>
