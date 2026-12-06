@@ -24,6 +24,7 @@ import {
   loadProfiles,
   loadSocialEvents,
   loadPublicPosts,
+  DEFAULT_SEPOLIA_CONTRACT_DEPLOYMENT_BLOCK,
   type ProfileEvent,
   type PostCommentEvent,
   type PublicPostEvent,
@@ -69,6 +70,10 @@ const walletStore = createStore({ eip1193Adapters: [] })
 
 function App() {
   const rpcUrl = import.meta.env.VITE_SEPOLIA_RPC_URL?.trim()
+  const configuredDeploymentBlock = import.meta.env.VITE_SEPOLIA_CONTRACT_DEPLOYMENT_BLOCK?.trim()
+  const contractDeploymentBlock = configuredDeploymentBlock
+    ? Number(configuredDeploymentBlock)
+    : DEFAULT_SEPOLIA_CONTRACT_DEPLOYMENT_BLOCK
   const provider = useMemo(
     () => (rpcUrl ? new RpcProvider({ nodeUrl: rpcUrl }) : null),
     [rpcUrl],
@@ -183,6 +188,10 @@ function App() {
       setContractConfigError(`Configure ${missingVariables.join(' and ')} before using the app.`)
       return
     }
+    if (!Number.isSafeInteger(contractDeploymentBlock) || contractDeploymentBlock < 0) {
+      setContractConfigError('Invalid Sepolia contract deployment block.')
+      return
+    }
     try {
       setContractAddress(validateAndParseAddress(configuredContract))
       setContractConfigError('')
@@ -193,7 +202,7 @@ function App() {
           : 'Invalid Sepolia contract address.',
       )
     }
-  }, [rpcUrl])
+  }, [contractDeploymentBlock, rpcUrl])
 
   useEffect(() => {
     if (!isConnected || !accountAddress) {
@@ -269,16 +278,75 @@ function App() {
       isFollowing(socialEvents, discoveredProfile.address, accountAddress))
 
   const refreshData = useCallback(async () => {
-    if (!isConnected || !isSepoliaWallet || !provider || !contractAddress || !accountAddress) return
+    if (
+      !isConnected ||
+      !isSepoliaWallet ||
+      !provider ||
+      !contractAddress ||
+      !accountAddress ||
+      !Number.isSafeInteger(contractDeploymentBlock) ||
+      contractDeploymentBlock < 0
+    ) {
+      return
+    }
     setRefreshing(true)
     setError('')
     try {
       const pollStartBlock = await provider.getBlockNumber()
+      const eventRange = { fromBlock: contractDeploymentBlock, toBlock: pollStartBlock }
       const [loadedProfiles, loadedPublicPosts, loadedSocial, loadedMessages] = await Promise.all([
-        loadProfiles(provider, contractAddress),
-        loadPublicPosts(provider, contractAddress),
-        loadSocialEvents(provider, contractAddress),
-        loadDirectMessages(provider, contractAddress, accountAddress),
+        loadProfiles(provider, contractAddress, {
+          ...eventRange,
+          onProgress: (partialProfiles) =>
+            setProfiles((current) => {
+              const merged = new Map(
+                current.map((profile) => [normalizedAddress(profile.address), profile]),
+              )
+              for (const profile of partialProfiles) {
+                merged.set(normalizedAddress(profile.address), profile)
+              }
+              return [...merged.values()]
+            }),
+        }),
+        loadPublicPosts(provider, contractAddress, {
+          ...eventRange,
+          onProgress: (partialPosts) =>
+            setPublicPosts((current) => {
+              const merged = new Map(
+                current.map((post) => [post.transactionHash, post]),
+              )
+              for (const post of partialPosts) merged.set(post.transactionHash, post)
+              return [...merged.values()].sort(
+                (left, right) =>
+                  left.blockNumber - right.blockNumber ||
+                  left.transactionIndex - right.transactionIndex,
+              )
+            }),
+        }),
+        loadSocialEvents(provider, contractAddress, {
+          ...eventRange,
+          onProgress: (partialEvents) =>
+            setSocialEvents((current) => {
+              const merged = new Map(
+                current.map((event) => [
+                  `${event.transactionHash}:${event.type}:${event.first}:${event.second}`,
+                  event,
+                ]),
+              )
+              for (const event of partialEvents) {
+                merged.set(
+                  `${event.transactionHash}:${event.type}:${event.first}:${event.second}`,
+                  event,
+                )
+              }
+              return [...merged.values()].sort(
+                (left, right) =>
+                  left.blockNumber - right.blockNumber ||
+                  left.transactionIndex - right.transactionIndex,
+              )
+            }),
+        }),
+        loadDirectMessages(provider, contractAddress, accountAddress, eventRange),
       ])
       const knownProfiles = new Map(
         loadedProfiles.map((profile) => [normalizedAddress(profile.address), profile]),
@@ -321,7 +389,14 @@ function App() {
     } finally {
       setRefreshing(false)
     }
-  }, [accountAddress, contractAddress, isConnected, isSepoliaWallet, provider])
+  }, [
+    accountAddress,
+    contractAddress,
+    contractDeploymentBlock,
+    isConnected,
+    isSepoliaWallet,
+    provider,
+  ])
 
   const refreshNewPublicPosts = useCallback(async () => {
     if (
@@ -339,8 +414,11 @@ function App() {
     try {
       const latestBlock = await provider.getBlockNumber()
       const chainReset = latestBlock < lastPublicPostBlockRef.current
-      const fromBlock = chainReset ? 0 : lastPublicPostBlockRef.current
-      const newPosts = await loadPublicPosts(provider, contractAddress, fromBlock)
+      const fromBlock = chainReset ? contractDeploymentBlock : lastPublicPostBlockRef.current
+      const newPosts = await loadPublicPosts(provider, contractAddress, {
+        fromBlock,
+        toBlock: latestBlock,
+      })
       setPublicPosts((current) => {
         const existingPosts = chainReset ? [] : current
         const knownHashes = new Set(existingPosts.map((post) => post.transactionHash))
@@ -358,7 +436,7 @@ function App() {
     } finally {
       pollingPublicPostsRef.current = false
     }
-  }, [contractAddress, isConnected, isSepoliaWallet, provider])
+  }, [contractAddress, contractDeploymentBlock, isConnected, isSepoliaWallet, provider])
 
   useEffect(() => {
     void refreshData()
@@ -699,7 +777,13 @@ function App() {
     if (!provider || !contractAddress) {
       throw new Error('Connect to Starknet Sepolia to load comments.')
     }
-    return loadPostCommentPage(provider, contractAddress, postTransactionHash, continuationToken)
+    return loadPostCommentPage(
+      provider,
+      contractAddress,
+      postTransactionHash,
+      continuationToken,
+      contractDeploymentBlock,
+    )
   }
 
   const sendMessage = async (event: FormEvent<HTMLFormElement>) => {

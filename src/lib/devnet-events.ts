@@ -52,6 +52,21 @@ type StarknetEvent = {
   transaction_index?: number
 }
 
+export const DEFAULT_SEPOLIA_CONTRACT_DEPLOYMENT_BLOCK = 19_213_676
+
+const EVENT_SCAN_BLOCK_SPAN = 500
+
+type EventRequest = {
+  eventName: string
+  keyFilters?: string[][]
+}
+
+type EventLoadOptions<T> = {
+  fromBlock?: number
+  toBlock?: number
+  onProgress?: (events: T[]) => void
+}
+
 function concatenate(parts: Uint8Array[]): Uint8Array {
   const length = parts.reduce((total, part) => total + part.length, 0)
   const result = new Uint8Array(length)
@@ -120,21 +135,21 @@ function selector(name: string): string {
   return hash.getSelectorFromName(name)
 }
 
-async function getEventPages(
+async function getEventPagesForRange(
   provider: ProviderInterface,
   contractAddress: string,
-  eventName: string,
-  keyFilters: string[][] = [],
-  fromBlock = 0,
+  request: EventRequest,
+  fromBlock: number,
+  toBlock: number,
 ): Promise<StarknetEvent[]> {
   const events: StarknetEvent[] = []
   let continuationToken: string | undefined
   do {
     const page = await provider.getEvents({
       from_block: { block_number: fromBlock },
-      to_block: 'latest',
+      to_block: { block_number: toBlock },
       address: validateAndParseAddress(contractAddress),
-      keys: [[selector(eventName)], ...keyFilters],
+      keys: [[selector(request.eventName)], ...(request.keyFilters ?? [])],
       chunk_size: 100,
       ...(continuationToken ? { continuation_token: continuationToken } : {}),
     })
@@ -142,6 +157,46 @@ async function getEventPages(
     continuationToken = page.continuation_token
   } while (continuationToken)
   return events
+}
+
+async function getEventBounds<T>(
+  provider: ProviderInterface,
+  options: EventLoadOptions<T>,
+): Promise<{ fromBlock: number; toBlock: number }> {
+  const fromBlock = options.fromBlock ?? DEFAULT_SEPOLIA_CONTRACT_DEPLOYMENT_BLOCK
+  const toBlock = options.toBlock ?? (await provider.getBlockNumber())
+  if (
+    !Number.isSafeInteger(fromBlock) ||
+    fromBlock < 0 ||
+    !Number.isSafeInteger(toBlock) ||
+    toBlock < 0
+  ) {
+    throw new Error('Invalid event scan block range.')
+  }
+  return { fromBlock, toBlock }
+}
+
+async function loadEventBatches(
+  provider: ProviderInterface,
+  contractAddress: string,
+  requests: EventRequest[],
+  fromBlock: number,
+  toBlock: number,
+  onProgress?: (events: StarknetEvent[][]) => void,
+): Promise<StarknetEvent[][]> {
+  const accumulated = requests.map(() => [] as StarknetEvent[])
+  for (let rangeTo = toBlock; rangeTo >= fromBlock; ) {
+    const rangeFrom = Math.max(fromBlock, rangeTo - EVENT_SCAN_BLOCK_SPAN + 1)
+    const batches = await Promise.all(
+      requests.map((request) =>
+        getEventPagesForRange(provider, contractAddress, request, rangeFrom, rangeTo),
+      ),
+    )
+    batches.forEach((events, index) => accumulated[index].push(...events))
+    onProgress?.(accumulated.map((events) => [...events]))
+    rangeTo = rangeFrom - 1
+  }
+  return accumulated
 }
 
 function deduplicate(events: StarknetEvent[]): StarknetEvent[] {
@@ -159,18 +214,19 @@ function addressKey(event: StarknetEvent, index: number): string {
   return validateAndParseAddress(event.keys[index])
 }
 
-export async function loadProfiles(
-  provider: ProviderInterface,
-  contractAddress: string,
-): Promise<ProfileEvent[]> {
-  const [registered, changedNames, updatedBios, updatedKeys] = await Promise.all([
-    getEventPages(provider, contractAddress, 'UsernameRegistered'),
-    getEventPages(provider, contractAddress, 'UsernameChanged'),
-    getEventPages(provider, contractAddress, 'BioUpdated'),
-    getEventPages(provider, contractAddress, 'EncryptionPublicKeyUpdated'),
-  ])
+function chronological(events: StarknetEvent[]): StarknetEvent[] {
+  return [...events].sort(
+    (left, right) =>
+      (left.block_number ?? 0) - (right.block_number ?? 0) ||
+      (left.transaction_index ?? 0) - (right.transaction_index ?? 0),
+  )
+}
+
+function buildProfiles(
+  [registered, changedNames, updatedBios, updatedKeys]: StarknetEvent[][],
+): ProfileEvent[] {
   const profiles = new Map<string, ProfileEvent>()
-  for (const event of registered) {
+  for (const event of chronological(registered)) {
     if (event.keys.length !== 3) throw new Error('Malformed username registration event.')
     const username = decodeByteArrayAt(event.data, 0)
     const publicKey = decodeByteArrayAt(event.data, username.next)
@@ -185,93 +241,128 @@ export async function loadProfiles(
       publicKey: publicKey.bytes,
     })
   }
-  for (const event of changedNames) {
+  for (const event of chronological(changedNames)) {
     if (event.keys.length !== 4) throw new Error('Malformed username change event.')
     const profile = profiles.get(addressKey(event, 1))
     if (profile) {
       profile.username = new TextDecoder('utf-8', { fatal: true }).decode(decodeByteArray(event.data))
     }
   }
-  for (const event of updatedBios) {
+  for (const event of chronological(updatedBios)) {
     if (event.keys.length !== 2) throw new Error('Malformed profile bio event.')
     const profile = profiles.get(addressKey(event, 1))
     if (profile) {
       profile.bio = new TextDecoder('utf-8', { fatal: true }).decode(decodeByteArray(event.data))
     }
   }
-  for (const event of updatedKeys) {
+  for (const event of chronological(updatedKeys)) {
     if (event.keys.length !== 2) throw new Error('Malformed encryption-key update event.')
-    const address = addressKey(event, 1)
-    const profile = profiles.get(address)
-    if (!profile) continue
-    profile.publicKey = decodeByteArray(event.data)
+    const profile = profiles.get(addressKey(event, 1))
+    if (profile) profile.publicKey = decodeByteArray(event.data)
   }
   return [...profiles.values()]
+}
+
+export async function loadProfiles(
+  provider: ProviderInterface,
+  contractAddress: string,
+  options: EventLoadOptions<ProfileEvent> = {},
+): Promise<ProfileEvent[]> {
+  const { fromBlock, toBlock } = await getEventBounds(provider, options)
+  const requests = [
+    { eventName: 'UsernameRegistered' },
+    { eventName: 'UsernameChanged' },
+    { eventName: 'BioUpdated' },
+    { eventName: 'EncryptionPublicKeyUpdated' },
+  ]
+  return loadEventBatches(
+    provider,
+    contractAddress,
+    requests,
+    fromBlock,
+    toBlock,
+    (batches) => options.onProgress?.(buildProfiles(batches)),
+  ).then(buildProfiles)
 }
 
 export async function loadSocialEvents(
   provider: ProviderInterface,
   contractAddress: string,
+  options: EventLoadOptions<SocialEvent> = {},
 ): Promise<SocialEvent[]> {
+  const { fromBlock, toBlock } = await getEventBounds(provider, options)
   const eventNames = [
     'UserFollowed',
     'UserUnfollowed',
   ] as const
-  const pages = await Promise.all(
-    eventNames.map((name) => getEventPages(provider, contractAddress, name)),
-  )
-  const result: SocialEvent[] = []
-  for (const [index, name] of eventNames.entries()) {
-    for (const event of deduplicate(pages[index])) {
-      if (event.keys.length !== 3) throw new Error(`Malformed ${name} event.`)
-      const first = addressKey(event, 1)
-      const second = addressKey(event, 2)
-      const type = name === 'UserFollowed' ? 'followed' : 'unfollowed'
-      result.push({
-        type,
-        first,
-        second,
-        transactionHash: event.transaction_hash,
-        blockNumber: event.block_number ?? 0,
-        transactionIndex: event.transaction_index ?? 0,
-      })
+  const buildSocialEvents = (batches: StarknetEvent[][]): SocialEvent[] => {
+    const result: SocialEvent[] = []
+    for (const [index, name] of eventNames.entries()) {
+      for (const event of deduplicate(chronological(batches[index]))) {
+        if (event.keys.length !== 3) throw new Error(`Malformed ${name} event.`)
+        const first = addressKey(event, 1)
+        const second = addressKey(event, 2)
+        const type = name === 'UserFollowed' ? 'followed' : 'unfollowed'
+        result.push({
+          type,
+          first,
+          second,
+          transactionHash: event.transaction_hash,
+          blockNumber: event.block_number ?? 0,
+          transactionIndex: event.transaction_index ?? 0,
+        })
+      }
     }
+    return result.sort(
+      (left, right) =>
+        left.blockNumber - right.blockNumber ||
+        left.transactionIndex - right.transactionIndex,
+    )
   }
-  return result.sort(
-    (left, right) =>
-      left.blockNumber - right.blockNumber ||
-      left.transactionIndex - right.transactionIndex,
+  const requests = eventNames.map((eventName) => ({ eventName }))
+  const batches = await loadEventBatches(
+    provider,
+    contractAddress,
+    requests,
+    fromBlock,
+    toBlock,
+    (partialBatches) => options.onProgress?.(buildSocialEvents(partialBatches)),
   )
+  return buildSocialEvents(batches)
 }
 
 export async function loadPublicPosts(
   provider: ProviderInterface,
   contractAddress: string,
-  fromBlock = 0,
+  options: EventLoadOptions<PublicPostEvent> = {},
 ): Promise<PublicPostEvent[]> {
-  const events = await getEventPages(
+  const { fromBlock, toBlock } = await getEventBounds(provider, options)
+  const buildPublicPosts = (events: StarknetEvent[]): PublicPostEvent[] =>
+    chronological(events)
+      .map((event) => {
+        if (event.keys.length !== 2) throw new Error('Malformed public post event.')
+        return {
+          author: addressKey(event, 1),
+          content: new TextDecoder('utf-8', { fatal: true }).decode(decodeByteArray(event.data)),
+          transactionHash: event.transaction_hash,
+          blockNumber: event.block_number ?? 0,
+          transactionIndex: event.transaction_index ?? 0,
+        }
+      })
+      .sort(
+        (left, right) =>
+          left.blockNumber - right.blockNumber ||
+          left.transactionIndex - right.transactionIndex,
+      )
+  const [events] = await loadEventBatches(
     provider,
     contractAddress,
-    'PublicPostPosted',
-    [],
+    [{ eventName: 'PublicPostPosted' }],
     fromBlock,
+    toBlock,
+    (batches) => options.onProgress?.(buildPublicPosts(batches[0])),
   )
-  return events
-    .map((event) => {
-      if (event.keys.length !== 2) throw new Error('Malformed public post event.')
-      return {
-        author: addressKey(event, 1),
-        content: new TextDecoder('utf-8', { fatal: true }).decode(decodeByteArray(event.data)),
-        transactionHash: event.transaction_hash,
-        blockNumber: event.block_number ?? 0,
-        transactionIndex: event.transaction_index ?? 0,
-      }
-    })
-    .sort(
-      (left, right) =>
-        left.blockNumber - right.blockNumber ||
-        left.transactionIndex - right.transactionIndex,
-    )
+  return buildPublicPosts(events)
 }
 
 export async function loadPostCommentPage(
@@ -279,10 +370,11 @@ export async function loadPostCommentPage(
   contractAddress: string,
   postTransactionHash: string,
   continuationToken?: string,
+  fromBlock = DEFAULT_SEPOLIA_CONTRACT_DEPLOYMENT_BLOCK,
 ): Promise<PostCommentPage> {
   const postHash = `0x${BigInt(postTransactionHash).toString(16)}`
   const page = await provider.getEvents({
-    from_block: { block_number: 0 },
+    from_block: { block_number: fromBlock },
     to_block: 'latest',
     address: validateAndParseAddress(contractAddress),
     keys: [[selector('PostCommentPosted')], [postHash]],
@@ -308,26 +400,33 @@ export async function loadDirectMessages(
   provider: ProviderInterface,
   contractAddress: string,
   accountAddress: string,
+  options: EventLoadOptions<DirectMessageEvent> = {},
 ): Promise<DirectMessageEvent[]> {
+  const { fromBlock, toBlock } = await getEventBounds(provider, options)
   const account = validateAndParseAddress(accountAddress)
-  const events = deduplicate([
-    ...(await getEventPages(provider, contractAddress, 'DirectMessagePosted', [[account]])),
-    ...(await getEventPages(provider, contractAddress, 'DirectMessagePosted', [[], [account]])),
-  ]).sort(
-    (left, right) =>
-      (left.block_number ?? 0) - (right.block_number ?? 0) ||
-      (left.transaction_index ?? 0) - (right.transaction_index ?? 0),
+  const buildDirectMessages = (batches: StarknetEvent[][]): DirectMessageEvent[] =>
+    deduplicate(chronological(batches.flat())).map((event) => {
+      if (event.keys.length !== 3 || event.data.length < 2) {
+        throw new Error('Malformed direct message event.')
+      }
+      return {
+        sender: addressKey(event, 1),
+        recipient: addressKey(event, 2),
+        encrypted: BigInt(event.data[0]) !== 0n,
+        package: decodeByteArray(event.data.slice(1)),
+        transactionHash: event.transaction_hash,
+      }
+    })
+  const batches = await loadEventBatches(
+    provider,
+    contractAddress,
+    [
+      { eventName: 'DirectMessagePosted', keyFilters: [[account]] },
+      { eventName: 'DirectMessagePosted', keyFilters: [[], [account]] },
+    ],
+    fromBlock,
+    toBlock,
+    (partialBatches) => options.onProgress?.(buildDirectMessages(partialBatches)),
   )
-  return events.map((event) => {
-    if (event.keys.length !== 3 || event.data.length < 2) {
-      throw new Error('Malformed direct message event.')
-    }
-    return {
-      sender: addressKey(event, 1),
-      recipient: addressKey(event, 2),
-      encrypted: BigInt(event.data[0]) !== 0n,
-      package: decodeByteArray(event.data.slice(1)),
-      transactionHash: event.transaction_hash,
-    }
-  })
+  return buildDirectMessages(batches)
 }
