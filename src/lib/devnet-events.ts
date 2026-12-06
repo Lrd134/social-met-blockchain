@@ -55,6 +55,7 @@ type StarknetEvent = {
 export const DEFAULT_SEPOLIA_CONTRACT_DEPLOYMENT_BLOCK = 19_213_676
 
 const EVENT_SCAN_BLOCK_SPAN = 500
+const ACCOUNT_PROFILE_TIMEOUT_MS = 15_000
 
 type EventRequest = {
   eventName: string
@@ -131,36 +132,58 @@ function decodeByteArray(data: string[]): Uint8Array {
   return decoded.bytes
 }
 
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timeoutId = setTimeout(
+      () => reject(new Error('Profile check timed out. Check your RPC connection and retry.')),
+      timeoutMs,
+    )
+    promise.then(
+      (result) => {
+        clearTimeout(timeoutId)
+        resolve(result)
+      },
+      (error: unknown) => {
+        clearTimeout(timeoutId)
+        reject(error)
+      },
+    )
+  })
+}
+
 export async function loadAccountProfile(
   provider: ProviderInterface,
   contractAddress: string,
   accountAddress: string,
 ): Promise<ProfileEvent | null> {
-  const parsedContractAddress = validateAndParseAddress(contractAddress)
-  const address = validateAndParseAddress(accountAddress)
-  const usernameHash = await provider.callContract({
-    contractAddress: parsedContractAddress,
-    entrypoint: 'username_hash_of',
-    calldata: [address],
-  })
-  if (!usernameHash[0]) throw new Error('The contract returned no registration status.')
-  if (BigInt(usernameHash[0]) === 0n) return null
+  const loadProfile = async (): Promise<ProfileEvent | null> => {
+    const parsedContractAddress = validateAndParseAddress(contractAddress)
+    const address = validateAndParseAddress(accountAddress)
+    const usernameHash = await provider.callContract({
+      contractAddress: parsedContractAddress,
+      entrypoint: 'username_hash_of',
+      calldata: [address],
+    })
+    if (!usernameHash[0]) throw new Error('The contract returned no registration status.')
+    if (BigInt(usernameHash[0]) === 0n) return null
 
-  const [username, bio, publicKey] = await Promise.all(
-    ['username_of', 'bio_of', 'encryption_public_key_of'].map((entrypoint) =>
-      provider.callContract({
-        contractAddress: parsedContractAddress,
-        entrypoint,
-        calldata: [address],
-      }),
-    ),
-  )
-  return {
-    address,
-    username: new TextDecoder('utf-8', { fatal: true }).decode(decodeByteArray(username)),
-    bio: new TextDecoder('utf-8', { fatal: true }).decode(decodeByteArray(bio)),
-    publicKey: decodeByteArray(publicKey),
+    const [username, bio, publicKey] = await Promise.all(
+      ['username_of', 'bio_of', 'encryption_public_key_of'].map((entrypoint) =>
+        provider.callContract({
+          contractAddress: parsedContractAddress,
+          entrypoint,
+          calldata: [address],
+        }),
+      ),
+    )
+    return {
+      address,
+      username: new TextDecoder('utf-8', { fatal: true }).decode(decodeByteArray(username)),
+      bio: new TextDecoder('utf-8', { fatal: true }).decode(decodeByteArray(bio)),
+      publicKey: decodeByteArray(publicKey),
+    }
   }
+  return withTimeout(loadProfile(), ACCOUNT_PROFILE_TIMEOUT_MS)
 }
 
 function selector(name: string): string {

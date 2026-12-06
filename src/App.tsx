@@ -103,13 +103,14 @@ function App() {
   const [profiles, setProfiles] = useState<ProfileEvent[]>([])
   const [accountRegistrationStatus, setAccountRegistrationStatus] =
     useState<AccountRegistrationStatus | null>(null)
+  const [profileCheckAttempt, setProfileCheckAttempt] = useState(0)
   const [publicPosts, setPublicPosts] = useState<PublicPostEvent[]>([])
   const [socialEvents, setSocialEvents] = useState<SocialEvent[]>([])
   const [messages, setMessages] = useState<DirectMessageView[]>([])
   const lastPublicPostBlockRef = useRef(-1)
   const pollingPublicPostsRef = useRef(false)
   const connectAttemptRef = useRef(0)
-  const profileCheckAccountRef = useRef('')
+  const accountProfileRef = useRef<{ address: string; profile: ProfileEvent } | null>(null)
   const [refreshing, setRefreshing] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -254,13 +255,59 @@ function App() {
     if (isConnected && isSepoliaWallet) return
     setProfiles([])
     setAccountRegistrationStatus(null)
-    profileCheckAccountRef.current = ''
+    accountProfileRef.current = null
     setPublicPosts([])
     setSocialEvents([])
     setMessages([])
     setDiscoveredProfile(null)
     lastPublicPostBlockRef.current = -1
   }, [isConnected, isSepoliaWallet])
+
+  useEffect(() => {
+    if (!isConnected || !isSepoliaWallet || !provider || !contractAddress || !accountAddress) {
+      return
+    }
+    let cancelled = false
+    const registrationAddress = normalizedAddress(accountAddress)
+    setAccountRegistrationStatus({ address: registrationAddress, status: 'checking' })
+    void loadAccountProfile(provider, contractAddress, accountAddress)
+      .then((accountProfile) => {
+        if (cancelled) return
+        accountProfileRef.current = accountProfile
+          ? { address: registrationAddress, profile: accountProfile }
+          : null
+        setAccountRegistrationStatus({
+          address: registrationAddress,
+          status: accountProfile ? 'registered' : 'unregistered',
+        })
+        setActivePage(accountProfile ? 'feed' : 'profile')
+        if (accountProfile) {
+          setProfiles((current) => {
+            const merged = new Map(
+              current.map((profile) => [normalizedAddress(profile.address), profile]),
+            )
+            merged.set(registrationAddress, accountProfile)
+            return [...merged.values()]
+          })
+        }
+      })
+      .catch((profileCheckError: unknown) => {
+        if (cancelled) return
+        const message =
+          profileCheckError instanceof Error
+            ? profileCheckError.message
+            : 'Could not verify this wallet’s profile.'
+        setAccountRegistrationStatus({
+          address: registrationAddress,
+          status: 'error',
+          error: message,
+        })
+        setError(message)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [accountAddress, contractAddress, isConnected, isSepoliaWallet, profileCheckAttempt, provider])
 
   const currentProfile = useMemo(
     () =>
@@ -324,39 +371,15 @@ function App() {
       !isSepoliaWallet ||
       !provider ||
       !contractAddress ||
-      !accountAddress ||
-      !Number.isSafeInteger(contractDeploymentBlock) ||
-      contractDeploymentBlock < 0
+      !accountAddress
     ) {
       return
     }
     setRefreshing(true)
     setError('')
-    const registrationAddress = normalizedAddress(accountAddress)
-    let profileCheckCompleted = false
-    setAccountRegistrationStatus({
-      address: registrationAddress,
-      status: 'checking',
-    })
     try {
-      const accountProfile = await loadAccountProfile(provider, contractAddress, accountAddress)
-      profileCheckCompleted = true
-      setAccountRegistrationStatus({
-        address: registrationAddress,
-        status: accountProfile ? 'registered' : 'unregistered',
-      })
-      if (profileCheckAccountRef.current !== registrationAddress) {
-        profileCheckAccountRef.current = registrationAddress
-        setActivePage(accountProfile ? 'feed' : 'profile')
-      }
-      if (accountProfile) {
-        setProfiles((current) => {
-          const merged = new Map(
-            current.map((profile) => [normalizedAddress(profile.address), profile]),
-          )
-          merged.set(registrationAddress, accountProfile)
-          return [...merged.values()]
-        })
+      if (!Number.isSafeInteger(contractDeploymentBlock) || contractDeploymentBlock < 0) {
+        throw new Error('Invalid contract deployment block configuration.')
       }
       const pollStartBlock = await provider.getBlockNumber()
       const eventRange = { fromBlock: contractDeploymentBlock, toBlock: pollStartBlock }
@@ -448,7 +471,10 @@ function App() {
       const mergedProfiles = new Map(
         loadedProfiles.map((profile) => [normalizedAddress(profile.address), profile]),
       )
-      if (accountProfile) mergedProfiles.set(registrationAddress, accountProfile)
+      const currentAccountProfile = accountProfileRef.current
+      if (currentAccountProfile?.address === normalizedAddress(accountAddress)) {
+        mergedProfiles.set(currentAccountProfile.address, currentAccountProfile.profile)
+      }
       setProfiles([...mergedProfiles.values()])
       setPublicPosts(loadedPublicPosts)
       setSocialEvents(loadedSocial)
@@ -457,13 +483,6 @@ function App() {
     } catch (refreshError) {
       const message =
         refreshError instanceof Error ? refreshError.message : 'Could not load social data.'
-      if (!profileCheckCompleted) {
-        setAccountRegistrationStatus({
-          address: registrationAddress,
-          status: 'error',
-          error: message,
-        })
-      }
       setError(message)
     } finally {
       setRefreshing(false)
@@ -476,6 +495,15 @@ function App() {
     isSepoliaWallet,
     provider,
   ])
+
+  const retryProfileCheck = () => {
+    setError('')
+    setAccountRegistrationStatus({
+      address: normalizedAddress(accountAddress),
+      status: 'checking',
+    })
+    setProfileCheckAttempt((attempt) => attempt + 1)
+  }
 
   const refreshNewPublicPosts = useCallback(async () => {
     if (
@@ -698,6 +726,10 @@ function App() {
       const existingProfile = await loadAccountProfile(provider, contractAddress, accountAddress)
       if (existingProfile) {
         const registrationAddress = normalizedAddress(accountAddress)
+        accountProfileRef.current = {
+          address: registrationAddress,
+          profile: existingProfile,
+        }
         setProfiles((current) => {
           const merged = new Map(
             current.map((profile) => [normalizedAddress(profile.address), profile]),
@@ -1218,7 +1250,7 @@ function App() {
             {currentAccountRegistrationStatus.error ??
               'Check your connection before trying to register.'}
           </p>
-          <button type="button" onClick={() => void refreshData()} disabled={refreshing}>
+          <button type="button" onClick={retryProfileCheck}>
             Retry
           </button>
         </section>
